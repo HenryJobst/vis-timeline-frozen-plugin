@@ -2,23 +2,60 @@
 import { ref, onMounted, onUnmounted } from 'vue'
 import { Timeline } from 'vis-timeline/standalone'
 import type { TimelineOptions } from 'vis-timeline/standalone'
-import { DataSet } from 'vis-data/standalone'
-import { generateRooms, generateBookings } from './bookingData'
+import { DataSet, DataView } from 'vis-data/standalone'
+import { generateRooms, generateBookings, UNASSIGNED_GROUP } from './bookingData'
 import type { Booking } from './bookingData'
 
-const timelineContainer = ref<HTMLDivElement | null>(null)
+// --- DOM-Refs ---
+const frozenContainer = ref<HTMLDivElement | null>(null)
+const scrollContainer = ref<HTMLDivElement | null>(null)
 const customScrollbarRef = ref<HTMLDivElement | null>(null)
 const customScrollbarInnerRef = ref<HTMLDivElement | null>(null)
 
-let timeline: Timeline | null = null
+// --- Timeline-Instanzen ---
+let frozenTimeline: Timeline | null = null
+let scrollTimeline: Timeline | null = null
 let scrollResizeObserver: ResizeObserver | null = null
 
+// --- Modal ---
 const selectedBooking = ref<Booking | null>(null)
 const modalVisible = ref(false)
 
-const rooms = generateRooms(50)
-const bookings = generateBookings(50)
+// --- Drag-State ---
+const dragOverTarget = ref<'frozen' | 'scroll' | null>(null)
 
+// --- Daten ---
+const rooms = generateRooms(49)
+const bookings = generateBookings(49)
+
+// Gemeinsames DataSet — Mutationen laufen immer hier durch.
+// Jede Timeline bekommt eine gefilterte DataView, damit Items mit
+// unbekannter Gruppe nicht fälschlicherweise in der anderen Timeline auftauchen.
+const sharedItems = new DataSet(
+  bookings.map(b => ({
+    id: b.id,
+    group: b.group,
+    content: b.content,
+    start: b.start,
+    end: b.end,
+    title: b.guestName,
+    className: b.group === UNASSIGNED_GROUP ? 'item-unassigned' : '',
+  }))
+)
+const frozenItems = new DataView(sharedItems, {
+  filter: (item) => item.group === UNASSIGNED_GROUP,
+})
+const scrollItems = new DataView(sharedItems, {
+  filter: (item) => item.group !== UNASSIGNED_GROUP,
+})
+
+const frozenGroups = new DataSet([
+  { id: UNASSIGNED_GROUP, content: 'ohne Zimmer' },
+])
+
+const scrollGroups = new DataSet(rooms)
+
+// --- Hilfsfunktionen ---
 function getWeekBounds(): { start: Date; end: Date } {
   const now = new Date()
   const day = now.getDay()
@@ -39,30 +76,10 @@ function formatDate(date: Date): string {
   })
 }
 
-onMounted(() => {
-  if (!timelineContainer.value) return
-
-  const groups = new DataSet(rooms)
-  const items = new DataSet(
-    bookings.map(b => ({
-      id: b.id,
-      group: b.group,
-      content: b.content,
-      start: b.start,
-      end: b.end,
-      title: b.guestName,
-    }))
-  )
-
-  const { start, end } = getWeekBounds()
-
-  const options: TimelineOptions = {
+function sharedOptions(start: Date, end: Date): TimelineOptions {
+  return {
     start,
     end,
-    stack: false,
-    groupHeightMode: 'fixed',
-    height: '100%',
-    verticalScroll: true,
     orientation: { axis: 'top', item: 'top' },
     zoomMin: 1000 * 60 * 60 * 24,
     zoomMax: 1000 * 60 * 60 * 24 * 90,
@@ -70,23 +87,239 @@ onMounted(() => {
     multiselect: false,
     locale: 'de',
   }
+}
 
-  timeline = new Timeline(timelineContainer.value, items, groups, options)
+// --- Drag & Drop (custom mousedown/mousemove/mouseup — kein HTML5 DnD) ---
+// HTML5 DnD kollidiert mit Hammer.js in vis-timeline. Stattdessen eigene
+// Maus-Drag-Logik mit capture:true, damit wir vor Hammer.js abfangen.
 
-  // Eigenen rechten Scrollbar mit der internen vis-timeline-Scrollbar synchronisieren.
-  // Die interne .vis-vertical-scroll ist die Gruppenleiste selbst (scrollbar container).
-  const nativeSb = timelineContainer.value.querySelector<HTMLElement>('.vis-vertical-scroll')
+interface DragState {
+  itemId: number
+  origGroup: number
+  itemEl: HTMLElement
+  ghost: HTMLDivElement
+  startX: number
+  startY: number
+  active: boolean
+  hoveredGroup: number | null   // Zielgruppe, laufend während Bewegung aktualisiert
+}
+
+function makeDraggable(container: HTMLDivElement, _tl: Timeline) {
+  // vis-timeline setzt ein internes JS-Property "vis-item" direkt auf den DOM-Knoten.
+  // Wir lesen es direkt aus — das ist zuverlässiger als getEventProperties.
+  function visItemFromTarget(target: EventTarget | null): { id: number; data: { group: number } } | null {
+    let el = target as HTMLElement | null
+    while (el) {
+      if (Object.prototype.hasOwnProperty.call(el, 'vis-item')) {
+        return (el as unknown as Record<string, unknown>)['vis-item'] as { id: number; data: { group: number } }
+      }
+      el = el.parentElement
+    }
+    return null
+  }
+
+  // vis-group-Property analog für Zielgruppe beim Drop
+  function visGroupFromPoint(x: number, y: number): number | null {
+    const el = document.elementFromPoint(x, y)
+    if (!el) return null
+    let cur: HTMLElement | null = el as HTMLElement
+    while (cur) {
+      if (Object.prototype.hasOwnProperty.call(cur, 'vis-group')) {
+        const g = (cur as unknown as Record<string, unknown>)['vis-group'] as { groupId: number }
+        return g?.groupId ?? null
+      }
+      cur = cur.parentElement
+    }
+    return null
+  }
+
+  container.addEventListener('pointerdown', (e: PointerEvent) => {
+    if (e.button !== 0) return
+
+    const visItem = visItemFromTarget(e.target)
+    if (!visItem) return
+
+    const id = visItem.id
+    const origGroup = visItem.data?.group ?? (sharedItems.get(id) as { group: number } | null)?.group
+    if (origGroup == null) return
+
+    const itemEl = (e.target as HTMLElement).closest('.vis-item') as HTMLElement | null
+    if (!itemEl) return
+
+    // Verhindert vis-timeline-Panning/Select beim Drag
+    e.stopPropagation()
+    e.preventDefault()
+
+    const state: DragState = {
+      itemId: id,
+      origGroup,
+      itemEl,
+      ghost: document.createElement('div'),
+      startX: e.clientX,
+      startY: e.clientY,
+      active: false,
+      hoveredGroup: null,
+    }
+
+    const onMove = (me: PointerEvent) => {
+      const dx = me.clientX - state.startX
+      const dy = me.clientY - state.startY
+
+      if (!state.active && Math.sqrt(dx * dx + dy * dy) > 6) {
+        state.active = true
+        state.itemEl.style.opacity = '0.35'
+        document.body.classList.add('dragging')
+
+        const content = state.itemEl.querySelector('.vis-item-content')?.textContent?.trim() ?? ''
+        state.ghost.className = 'drag-ghost'
+        state.ghost.textContent = content
+        document.body.appendChild(state.ghost)
+
+        modalVisible.value = false
+        selectedBooking.value = null
+      }
+
+      if (!state.active) return
+
+      state.ghost.style.left = `${me.clientX + 14}px`
+      state.ghost.style.top = `${me.clientY - 14}px`
+
+      // Ghost kurz ausblenden damit elementFromPoint ihn ignoriert
+      state.ghost.style.visibility = 'hidden'
+      const under = document.elementFromPoint(me.clientX, me.clientY)
+      state.ghost.style.visibility = ''
+
+      if (under?.closest('.frozen-row')) {
+        dragOverTarget.value = 'frozen'
+        state.hoveredGroup = null
+      } else if (under?.closest('.scroll-container-wrapper')) {
+        dragOverTarget.value = 'scroll'
+        // Zielgruppe direkt aus vis-group JS-Property lesen
+        const ghost = state.ghost
+        ghost.style.visibility = 'hidden'
+        state.hoveredGroup = visGroupFromPoint(me.clientX, me.clientY)
+        ghost.style.visibility = ''
+      } else {
+        dragOverTarget.value = null
+        state.hoveredGroup = null
+      }
+    }
+
+    const onUp = (_me: PointerEvent) => {
+      document.removeEventListener('pointermove', onMove)
+      document.removeEventListener('pointerup', onUp)
+
+      if (!state.active) return
+
+      state.itemEl.style.opacity = ''
+      document.body.classList.remove('dragging')
+      document.body.removeChild(state.ghost)
+
+      const target = dragOverTarget.value
+      dragOverTarget.value = null
+
+      if (target === 'frozen' && state.origGroup !== UNASSIGNED_GROUP) {
+        sharedItems.update({ id: state.itemId, group: UNASSIGNED_GROUP, className: 'item-unassigned' })
+      } else if (target === 'scroll' && state.hoveredGroup != null) {
+        sharedItems.update({ id: state.itemId, group: state.hoveredGroup, className: '' })
+      }
+    }
+
+    document.addEventListener('pointermove', onMove)
+    document.addEventListener('pointerup', onUp)
+  }, { capture: true })
+}
+
+// --- Rechtsklick öffnet Details-Modal ---
+function bindContextMenu(container: HTMLDivElement, tl: Timeline) {
+  container.addEventListener('contextmenu', (e: MouseEvent) => {
+    e.preventDefault()
+    const props = tl.getEventProperties(e)
+    const id = props.item as number | null
+    if (id == null) return
+    const raw = bookings.find(b => b.id === id) ?? null
+    if (!raw) return
+    selectedBooking.value = raw
+    modalVisible.value = true
+  })
+}
+
+function closeModal() {
+  modalVisible.value = false
+  selectedBooking.value = null
+}
+
+// --- Lifecycle ---
+onMounted(() => {
+  if (!frozenContainer.value || !scrollContainer.value) return
+
+  const { start, end } = getWeekBounds()
+  const base = sharedOptions(start, end)
+
+  // Frozen Timeline ("ohne Zimmer") — trägt die gemeinsame Zeitachse.
+  // stack: true + groupHeightMode: 'auto' → Zeile wächst bei zeitgleichen Buchungen.
+  // maxHeight: 70vh + verticalScroll → intern scrollbar wenn zu groß.
+  frozenTimeline = new Timeline(
+    frozenContainer.value,
+    frozenItems,
+    frozenGroups,
+    {
+      ...base,
+      stack: true,
+      groupHeightMode: 'auto',
+      maxHeight: '30vh',
+      verticalScroll: true,
+      showCurrentTime: true,
+    }
+  )
+  bindContextMenu(frozenContainer.value, frozenTimeline)
+  makeDraggable(frozenContainer.value, frozenTimeline)
+
+  // Scroll Timeline (Zimmer 1–49) — keine eigene Zeitachse, feste Zeilenhöhe.
+  scrollTimeline = new Timeline(
+    scrollContainer.value,
+    scrollItems,
+    scrollGroups,
+    {
+      ...base,
+      stack: false,
+      groupHeightMode: 'fixed',
+      height: '100%',
+      verticalScroll: true,
+      showCurrentTime: true,
+      showMajorLabels: false,
+      showMinorLabels: false,
+    }
+  )
+  bindContextMenu(scrollContainer.value, scrollTimeline)
+  makeDraggable(scrollContainer.value, scrollTimeline)
+
+  // Zoom/Pan synchron halten
+  let syncing = false
+  frozenTimeline.on('rangechange', (props) => {
+    if (syncing) return
+    syncing = true
+    scrollTimeline?.setWindow(props.start, props.end, { animation: false })
+    syncing = false
+  })
+  scrollTimeline.on('rangechange', (props) => {
+    if (syncing) return
+    syncing = true
+    frozenTimeline?.setWindow(props.start, props.end, { animation: false })
+    syncing = false
+  })
+
+  // Custom Scrollbar rechts für die Scroll-Timeline
+  const nativeSb = scrollContainer.value.querySelector<HTMLElement>('.vis-vertical-scroll')
   const nativeContent = nativeSb?.querySelector<HTMLElement>('.vis-content')
 
   if (nativeSb && nativeContent && customScrollbarRef.value && customScrollbarInnerRef.value) {
     const customSb = customScrollbarRef.value
     const customInner = customScrollbarInnerRef.value
 
-    // Scrollbar unterhalb der Zeitachse starten
-    const topOffset = parseInt(nativeSb.style.top) || 48
-    customSb.style.top = `calc(1rem + ${topOffset}px)`
+    // Scroll-Timeline hat keine Zeitachse → Scrollbar startet bei 0
+    customSb.style.top = '0px'
 
-    // Inhaltshöhe via ResizeObserver synchron halten
     const syncHeight = () => {
       const h = `${nativeSb.scrollHeight}px`
       if (customInner.style.height !== h) customInner.style.height = h
@@ -95,7 +328,6 @@ onMounted(() => {
     scrollResizeObserver = new ResizeObserver(syncHeight)
     scrollResizeObserver.observe(nativeContent)
 
-    // Loop-sicherer bidirektionaler Sync
     let lastScrolledBy: 'custom' | 'native' | null = null
 
     customSb.addEventListener('scroll', () => {
@@ -103,15 +335,14 @@ onMounted(() => {
       lastScrolledBy = 'custom'
       nativeSb.scrollTop = customSb.scrollTop
     })
-
     nativeSb.addEventListener('scroll', () => {
       if (lastScrolledBy === 'custom') { lastScrolledBy = null; return }
       lastScrolledBy = 'native'
       customSb.scrollTop = nativeSb.scrollTop
     })
 
-    // Mausrad auf Inhaltsbereich → vertikales Scrollen
-    const centerPanel = timelineContainer.value.querySelector<HTMLElement>('.vis-panel.vis-center')
+    // Mausrad auf Inhaltsbereich der Scroll-Timeline
+    const centerPanel = scrollContainer.value.querySelector<HTMLElement>('.vis-panel.vis-center')
     if (centerPanel) {
       centerPanel.addEventListener('wheel', (e: WheelEvent) => {
         if (!e.ctrlKey && Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
@@ -123,46 +354,72 @@ onMounted(() => {
     }
   }
 
-  timeline.on('select', (props: { items: number[] }) => {
-    const [id] = props.items
-    if (id == null) {
-      modalVisible.value = false
-      selectedBooking.value = null
-      return
-    }
-    const booking = bookings.find(b => b.id === id) ?? null
-    selectedBooking.value = booking
-    modalVisible.value = booking !== null
+  // Linke Spaltenbreite angleichen — einmalig nach dem ersten Render.
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      syncColumnWidths()
+    })
   })
+
+  // Erneut angleichen wenn die frozen Row ihre Höhe ändert (Stacking).
+  if (frozenContainer.value) {
+    const frozenHeightObserver = new ResizeObserver(() => syncColumnWidths())
+    frozenHeightObserver.observe(frozenContainer.value)
+    // In onUnmounted wird dieser Observer nicht explizit getrennt,
+    // da frozenContainer beim Unmount verschwindet.
+  }
 })
+
+function syncColumnWidths() {
+  if (!frozenContainer.value || !scrollContainer.value) return
+  const frozenLeft = frozenContainer.value.querySelector<HTMLElement>('.vis-panel.vis-left')
+  const scrollLeft = scrollContainer.value.querySelector<HTMLElement>('.vis-panel.vis-left')
+  if (!frozenLeft || !scrollLeft) return
+
+  // Aktuelle Breiten messen und Maximum erzwingen
+  frozenLeft.style.minWidth = ''
+  scrollLeft.style.minWidth = ''
+  const maxWidth = Math.max(frozenLeft.offsetWidth, scrollLeft.offsetWidth)
+  frozenLeft.style.minWidth = `${maxWidth}px`
+  scrollLeft.style.minWidth = `${maxWidth}px`
+
+  // vis-timeline neu layouten lassen
+  frozenTimeline?.redraw()
+  scrollTimeline?.redraw()
+}
 
 onUnmounted(() => {
   scrollResizeObserver?.disconnect()
-  timeline?.destroy()
+  frozenTimeline?.destroy()
+  scrollTimeline?.destroy()
 })
-
-function closeModal() {
-  modalVisible.value = false
-  selectedBooking.value = null
-  timeline?.setSelection([])
-}
 </script>
 
 <template>
   <div class="app">
     <header class="app-header">
       <h1>Zimmerbuchungen</h1>
-      <p class="subtitle">50 Zimmer · Aktuelle Woche · Zoom &amp; Pan aktiv</p>
+      <p class="subtitle">49 Zimmer · D&amp;D zum Zuweisen · Rechtsklick für Details · Zoom &amp; Pan aktiv</p>
     </header>
 
-    <div class="timeline-wrapper">
-      <div ref="timelineContainer" class="timeline-container" />
-      <!-- Eigener Scrollbar rechts -->
-      <div ref="customScrollbarRef" class="custom-scrollbar">
-        <div ref="customScrollbarInnerRef" class="custom-scrollbar-inner" />
+    <div class="main-layout">
+      <!-- Fixierte "ohne Zimmer"-Zeile -->
+      <div class="frozen-row" :class="{ 'drop-target': dragOverTarget === 'frozen' }">
+        <div ref="frozenContainer" class="frozen-container" />
+      </div>
+
+      <!-- Scrollbare Zimmer-Zeilen + eigener Scrollbar -->
+      <div class="scroll-area">
+        <div class="scroll-container-wrapper" :class="{ 'drop-target': dragOverTarget === 'scroll' }">
+          <div ref="scrollContainer" class="scroll-container" />
+        </div>
+        <div ref="customScrollbarRef" class="custom-scrollbar">
+          <div ref="customScrollbarInnerRef" class="custom-scrollbar-inner" />
+        </div>
       </div>
     </div>
 
+    <!-- Details-Modal -->
     <Transition name="modal">
       <div v-if="modalVisible && selectedBooking" class="modal-overlay" @click.self="closeModal">
         <div class="modal">
@@ -170,7 +427,7 @@ function closeModal() {
           <h2>Buchungsdetails</h2>
           <dl>
             <dt>Zimmer</dt>
-            <dd>{{ selectedBooking.roomNumber }}</dd>
+            <dd>{{ selectedBooking.roomNumber ?? 'ohne Zimmer' }}</dd>
             <dt>Gast</dt>
             <dd>{{ selectedBooking.guestName }}</dd>
             <dt>Anreise</dt>
@@ -199,6 +456,27 @@ html, body, #app {
   background: #f5f7fa;
   color: #1a1a2e;
 }
+
+body.dragging,
+body.dragging * {
+  cursor: grabbing !important;
+  user-select: none !important;
+}
+
+.drag-ghost {
+  position: fixed;
+  pointer-events: none;
+  background: #4c6ef5;
+  color: #fff;
+  padding: 3px 10px;
+  border-radius: 4px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  z-index: 9999;
+  box-shadow: 0 4px 16px rgba(0,0,0,0.3);
+  white-space: nowrap;
+  transform: rotate(2deg);
+}
 </style>
 
 <style scoped>
@@ -226,22 +504,65 @@ html, body, #app {
   margin-top: 0.2rem;
 }
 
-.timeline-wrapper {
+/* Haupt-Layout: frozen oben, scroll darunter */
+.main-layout {
   flex: 1;
+  display: flex;
+  flex-direction: column;
   overflow: hidden;
   padding: 1rem;
+  gap: 0;
+}
+
+/* Fixierte "ohne Zimmer"-Zeile */
+.frozen-row {
+  flex-shrink: 0;
+  border-radius: 8px 8px 0 0;
+  border-bottom: 2px solid rgba(0,0,0,0.10);
+  background: #fff;
+  z-index: 10;
+  position: relative;
+  transition: background 0.15s;
+}
+
+.frozen-row.drop-target {
+  background: #fff3e0;
+  outline: 2px dashed #e67700;
+}
+
+.frozen-container {
+  /* vis-timeline bestimmt die Höhe selbst (Achse + 1 Gruppe) */
+}
+
+/* Scrollbare Zone — z-index höher als frozen-row, damit kein Schatten-Überlauf */
+.scroll-area {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+  z-index: 11;
   position: relative;
 }
 
-.timeline-container {
-  height: 100%;
-  border-radius: 8px;
+.scroll-container-wrapper {
+  flex: 1;
   overflow: hidden;
-  box-shadow: 0 2px 12px rgba(0,0,0,0.08);
+  border-radius: 0 0 8px 8px;
+  box-shadow: 0 2px 12px rgba(0,0,0,0.06);
   background: #fff;
+  transition: background 0.15s;
 }
 
-/* Nativen Browser-Scrollbar der scrollbaren Panels verstecken */
+.scroll-container-wrapper.drop-target {
+  background: #eef2ff;
+  outline: 2px dashed #4c6ef5;
+}
+
+.scroll-container {
+  height: 100%;
+}
+
+/* Nativen Browser-Scrollbar der scrollbaren Panels ausblenden */
 :deep(.vis-vertical-scroll) {
   scrollbar-width: none;
 }
@@ -249,39 +570,10 @@ html, body, #app {
   display: none;
 }
 
-/* Eigener Scrollbar rechts */
-.custom-scrollbar {
-  position: absolute;
-  right: 1rem;
-  bottom: 1rem;
-  width: 8px;
-  overflow-y: scroll;
-  overflow-x: hidden;
-  border-radius: 4px;
-  background: transparent;
-  z-index: 10;
-}
-
-.custom-scrollbar::-webkit-scrollbar {
-  width: 8px;
-}
-
-.custom-scrollbar::-webkit-scrollbar-track {
-  background: rgba(0, 0, 0, 0.06);
-  border-radius: 4px;
-}
-
-.custom-scrollbar::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.25);
-  border-radius: 4px;
-}
-
-.custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.45);
-}
-
-.custom-scrollbar-inner {
-  width: 1px;
+/* Zeitachse der Scroll-Timeline ausblenden (gemeinsame Achse kommt von frozen) */
+:deep(.scroll-container .vis-panel.vis-top),
+:deep(.scroll-container .vis-panel.vis-bottom) {
+  display: none !important;
 }
 
 /* vis-timeline overrides */
@@ -302,11 +594,59 @@ html, body, #app {
   border-color: #3b5bdb;
   background-color: #4c6ef5;
   color: #fff;
+  cursor: grab;
+  user-select: none;
+}
+
+:deep(.vis-item.item-unassigned) {
+  border-color: #e67700;
+  background-color: #fd7e14;
 }
 
 :deep(.vis-item.vis-selected) {
   border-color: #e03131;
   background-color: #fa5252;
+}
+
+/* "ohne Zimmer"-Label fett hervorheben */
+:deep(.frozen-container .vis-label) {
+  font-weight: 700;
+  color: #e67700;
+}
+
+/* Eigener Scrollbar rechts */
+.custom-scrollbar {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 8px;
+  overflow-y: scroll;
+  overflow-x: hidden;
+  border-radius: 4px;
+  background: transparent;
+  z-index: 10;
+}
+
+.custom-scrollbar::-webkit-scrollbar {
+  width: 8px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: rgba(0,0,0,0.06);
+  border-radius: 4px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: rgba(0,0,0,0.25);
+  border-radius: 4px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: rgba(0,0,0,0.45);
+}
+
+.custom-scrollbar-inner {
+  width: 1px;
 }
 
 /* Modal */
@@ -375,20 +715,8 @@ dd {
 }
 
 /* Transition */
-.modal-enter-active,
-.modal-leave-active {
-  transition: opacity 0.2s ease;
-}
-.modal-enter-from,
-.modal-leave-to {
-  opacity: 0;
-}
-.modal-enter-active .modal,
-.modal-leave-active .modal {
-  transition: transform 0.2s ease;
-}
-.modal-enter-from .modal,
-.modal-leave-to .modal {
-  transform: scale(0.95);
-}
+.modal-enter-active, .modal-leave-active { transition: opacity 0.2s ease; }
+.modal-enter-from, .modal-leave-to { opacity: 0; }
+.modal-enter-active .modal, .modal-leave-active .modal { transition: transform 0.2s ease; }
+.modal-enter-from .modal, .modal-leave-to .modal { transform: scale(0.95); }
 </style>
