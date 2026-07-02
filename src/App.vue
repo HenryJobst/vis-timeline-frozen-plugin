@@ -5,6 +5,7 @@ import type { TimelineOptions } from 'vis-timeline/standalone'
 import { DataSet, DataView } from 'vis-data/standalone'
 import { generateRooms, generateBookings, UNASSIGNED_GROUP } from './bookingData'
 import type { Booking } from './bookingData'
+import { fetchHolidays, weekendRanges, addDays } from './holidays'
 
 // --- DOM-Refs ---
 const frozenContainer = ref<HTMLDivElement | null>(null)
@@ -31,7 +32,19 @@ const bookings = generateBookings(49)
 // Gemeinsames DataSet — Mutationen laufen immer hier durch.
 // Jede Timeline bekommt eine gefilterte DataView, damit Items mit
 // unbekannter Gruppe nicht fälschlicherweise in der anderen Timeline auftauchen.
-const sharedItems = new DataSet(
+// Gemeinsamer Item-Typ: Buchungen + Background-Bänder (Wochenende/Feiertag)
+interface TimelineItem {
+  id: number | string
+  group?: number
+  content: string
+  start: Date
+  end: Date
+  title?: string
+  className?: string
+  type?: 'background'
+}
+
+const sharedItems = new DataSet<TimelineItem>(
   bookings.map(b => ({
     id: b.id,
     group: b.group,
@@ -42,11 +55,13 @@ const sharedItems = new DataSet(
     className: b.group === UNASSIGNED_GROUP ? 'item-unassigned' : '',
   }))
 )
+// Background-Items ohne Gruppe erscheinen in beiden Timelines über die
+// volle Höhe — die Filter lassen sie deshalb immer durch.
 const frozenItems = new DataView(sharedItems, {
-  filter: (item) => item.group === UNASSIGNED_GROUP,
+  filter: (item) => item.type === 'background' || item.group === UNASSIGNED_GROUP,
 })
 const scrollItems = new DataView(sharedItems, {
-  filter: (item) => item.group !== UNASSIGNED_GROUP,
+  filter: (item) => item.type === 'background' || item.group !== UNASSIGNED_GROUP,
 })
 
 const frozenGroups = new DataSet([
@@ -54,6 +69,48 @@ const frozenGroups = new DataSet([
 ])
 
 const scrollGroups = new DataSet(rooms)
+
+// --- Wochenend-/Feiertags-Hervorhebung ---
+// Abdeckung: ±180 Tage um heute — deckt den zoombaren Bereich (zoomMax 90 Tage) ab.
+const HIGHLIGHT_DAYS = 180
+const highlightToday = new Date()
+highlightToday.setHours(0, 0, 0, 0)
+const highlightFrom = addDays(highlightToday, -HIGHLIGHT_DAYS)
+const highlightTo = addDays(highlightToday, HIGHLIGHT_DAYS)
+
+// Wochenenden sind lokal berechenbar — sofort als Background-Bänder einfügen.
+sharedItems.add(
+  weekendRanges(highlightFrom, highlightTo).map((r, i) => ({
+    id: `weekend-${i}`,
+    start: r.start,
+    end: r.end,
+    type: 'background' as const,
+    className: 'bg-weekend',
+    content: '',
+  }))
+)
+
+// Feiertagsname pro Datum (Key: `${jahr}-${monatsIndex}-${tag}`) — für die Achsen-Legende.
+const holidayNameByDate = new Map<string, string>()
+
+// Feiertage kommen (simuliert) vom Backend und werden nachträglich eingefügt.
+function loadHolidays() {
+  fetchHolidays('BE', highlightFrom, highlightTo).then(holidays => {
+    sharedItems.add(
+      holidays.map(h => ({
+        id: `holiday-${h.date.getFullYear()}-${h.date.getMonth() + 1}-${h.date.getDate()}`,
+        start: h.date,
+        end: addDays(h.date, 1),
+        type: 'background' as const,
+        className: 'bg-holiday',
+        content: '',
+      }))
+    )
+    for (const h of holidays) {
+      holidayNameByDate.set(`${h.date.getFullYear()}-${h.date.getMonth()}-${h.date.getDate()}`, h.name)
+    }
+  })
+}
 
 // --- Hilfsfunktionen ---
 function getWeekBounds(): { start: Date; end: Date } {
@@ -354,6 +411,9 @@ onMounted(() => {
     }
   }
 
+  // Feiertage vom (simulierten) Backend laden — Bänder erscheinen nachträglich.
+  loadHolidays()
+
   // Linke Spaltenbreite angleichen — einmalig nach dem ersten Render.
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
@@ -606,6 +666,19 @@ body.dragging * {
 :deep(.vis-item.vis-selected) {
   border-color: #e03131;
   background-color: #fa5252;
+}
+
+/* Wochenend-/Feiertags-Hintergrundbänder (beide Timelines).
+   pointer-events: none → kein Konflikt mit Drag&Drop/elementFromPoint. */
+:deep(.vis-item.vis-background.bg-weekend) {
+  background: #eceef1;
+  pointer-events: none;
+}
+
+:deep(.vis-item.vis-background.bg-holiday) {
+  background: #ffe3e3;
+  pointer-events: none;
+  z-index: 1; /* Feiertag gewinnt über Wochenende */
 }
 
 /* "ohne Zimmer"-Label fett hervorheben */
