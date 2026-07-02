@@ -109,6 +109,64 @@ function loadHolidays() {
     for (const h of holidays) {
       holidayNameByDate.set(`${h.date.getFullYear()}-${h.date.getMonth()}-${h.date.getDate()}`, h.name)
     }
+    decorateAxisLegend()
+  })
+}
+
+// --- Achsen-Legende (nur obere Timeline) ---
+// Die Tages-Zellen der Achse dienen als Legende: Wochenenden grau, Feiertage
+// rosé mit Tooltip (title = Feiertagsname). Zuordnung Zelle → Datum läuft
+// positionsbasiert über das aktuelle Fenster (locale- und zoom-unabhängig).
+// vis-timeline recycelt Zellen-DOM, daher werden Klassen/Titel immer erst
+// zurückgesetzt und dann neu vergeben.
+function decorateAxisLegend() {
+  if (!frozenTimeline || !frozenContainer.value) return
+  const axis = frozenContainer.value.querySelector<HTMLElement>(
+    '.vis-panel.vis-top .vis-time-axis.vis-foreground'
+  )
+  if (!axis || axis.clientWidth === 0) return
+
+  const win = frozenTimeline.getWindow()
+  const msPerPx = (win.end.getTime() - win.start.getTime()) / axis.clientWidth
+  const axisLeft = axis.getBoundingClientRect().left
+
+  const DAY_MS = 24 * 60 * 60 * 1000
+
+  axis.querySelectorAll<HTMLElement>('.vis-text.vis-minor').forEach(cell => {
+    cell.classList.remove('vis-weekend', 'vis-holiday')
+    cell.removeAttribute('title')
+
+    const rect = cell.getBoundingClientRect()
+    const tLeft = win.start.getTime() + (rect.left - axisLeft) * msPerPx
+    const tRight = tLeft + rect.width * msPerPx
+
+    // Zellen breiter als 3 Tage (Wochen-/Monatsskala) nicht einfärben —
+    // eine Teilfärbung wäre dort irreführend.
+    if (tRight - tLeft > 3 * DAY_MS) return
+
+    // Feiertag gewinnt: alle von der Zelle abgedeckten Tage scannen
+    // (bei groben Skalen deckt eine Zelle mehrere Tage ab).
+    const eps = (tRight - tLeft) * 0.05
+    let holidayName: string | undefined
+    const day = new Date(tLeft + eps)
+    day.setHours(12, 0, 0, 0) // Tagesmitte gegen Rundungs-/DST-Kanten
+    while (day.getTime() < tRight - eps && holidayName === undefined) {
+      holidayName = holidayNameByDate.get(
+        `${day.getFullYear()}-${day.getMonth()}-${day.getDate()}`
+      )
+      day.setDate(day.getDate() + 1)
+    }
+
+    if (holidayName !== undefined) {
+      cell.classList.add('vis-holiday')
+      cell.title = holidayName
+      return
+    }
+
+    const mid = new Date((tLeft + tRight) / 2)
+    if (mid.getDay() === 0 || mid.getDay() === 6) {
+      cell.classList.add('vis-weekend')
+    }
   })
 }
 
@@ -331,6 +389,9 @@ onMounted(() => {
   )
   bindContextMenu(frozenContainer.value, frozenTimeline)
   makeDraggable(frozenContainer.value, frozenTimeline)
+
+  // Achsen-Legende nach jedem Repaint neu anwenden (Pan/Zoom/Datenänderung)
+  frozenTimeline.on('changed', decorateAxisLegend)
 
   // Scroll Timeline (Zimmer 1–49) — keine eigene Zeitachse, feste Zeilenhöhe.
   scrollTimeline = new Timeline(
@@ -679,6 +740,16 @@ body.dragging * {
   background: #ffe3e3;
   pointer-events: none;
   z-index: 1; /* Feiertag gewinnt über Wochenende */
+}
+
+/* Achsen-Legende (obere Timeline): Tages-Zellen einfärben */
+:deep(.frozen-container .vis-time-axis .vis-text.vis-weekend) {
+  background: #eceef1;
+}
+
+:deep(.frozen-container .vis-time-axis .vis-text.vis-holiday) {
+  background: #ffe3e3;
+  cursor: help;
 }
 
 /* "ohne Zimmer"-Label fett hervorheben */
